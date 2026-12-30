@@ -1,3 +1,7 @@
+import os
+
+os.environ.setdefault("MONGO_URI", "mongodb://127.0.0.1:27017/test_student_db")
+
 import pytest
 from app import app, mongo
 from bson.objectid import ObjectId
@@ -5,7 +9,6 @@ from bson.objectid import ObjectId
 @pytest.fixture
 def client():
     app.config["TESTING"] = True
-    app.config["MONGO_URI"] = "mongodb://localhost:27017/test_student_db"  # test DB
     client = app.test_client()
 
     # Setup: clear and create test data
