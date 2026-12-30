@@ -32,8 +32,13 @@ pipeline {
             steps {
                 script { env.FAILED_STAGE = env.STAGE_NAME }
                 sh '''
-                    python3 -m venv .venv
-                    .venv/bin/pip install -r requirements.txt pytest
+                    set -eu
+                    NAME="python-test-${BUILD_NUMBER}"
+                    docker rm -f "$NAME" >/dev/null 2>&1 || true
+                    docker run -d --name "$NAME" --network host \
+                        --volume "$WORKSPACE:/workspace" --workdir /workspace \
+                        python:3.12-slim sleep infinity
+                    docker exec "$NAME" python -m pip install --no-cache-dir -r requirements.txt
                 '''
             }
         }
@@ -60,7 +65,11 @@ pipeline {
                         exit 1
                     fi
 
-                    MONGO_URI=mongodb://127.0.0.1:27018/test_student_db .venv/bin/pytest test_app.py
+                    docker exec \
+                        -e MONGO_URI=mongodb://127.0.0.1:27018/test_student_db \
+                        -e PYTHONDONTWRITEBYTECODE=1 \
+                        "python-test-${BUILD_NUMBER}" \
+                        python -m pytest -p no:cacheprovider test_app.py
                 '''
             }
         }
@@ -123,6 +132,9 @@ REMOTE
     }
 
     post {
+        always {
+            sh 'docker rm -f "python-test-${BUILD_NUMBER}" "mongo-test-${BUILD_NUMBER}" >/dev/null 2>&1 || true'
+        }
         success {
             emailext to: env.EMAIL_TO,
                 subject: "SUCCESS: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
