@@ -13,6 +13,7 @@ concurrency:
 
 jobs:
   build-test-deploy:
+    environment: studentdb-app-deployment
     runs-on: ubuntu-latest
 
     services:
