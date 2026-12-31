@@ -24,7 +24,7 @@ jobs:
     env:
       AWS_REGION: ap-south-1
       ECR_REPOSITORY: flask-practice
-      EC2_HOST: ${{ secrets.EC2_HOST }}
+      EC2_INSTANCE_ID: ${{ secrets.EC2_INSTANCE_ID }}
       EC2_USER: ${{ secrets.EC2_USER }}
 
     steps:
@@ -75,8 +75,8 @@ jobs:
       - name: Validate deployment configuration
         id: validate_deployment
         run: |
-          if [ -z "$EC2_HOST" ]; then
-            echo "::error::GitHub Actions secret EC2_HOST is missing."
+          if [ -z "$EC2_INSTANCE_ID" ]; then
+            echo "::error::GitHub Actions secret EC2_INSTANCE_ID is missing."
             exit 1
           fi
           if [ -z "$EC2_USER" ]; then
@@ -91,6 +91,23 @@ jobs:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve current EC2 public IP
+        id: resolve_ec2_host
+        run: |
+          set -eu
+          host=$(aws ec2 describe-instances \
+            --region "$AWS_REGION" \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --filters "Name=instance-state-name,Values=running" \
+            --query 'Reservations[0].Instances[0].PublicIpAddress' \
+            --output text)
+          if [ -z "$host" ] || [ "$host" = "None" ]; then
+            echo "::error::No public IP found for running instance $EC2_INSTANCE_ID in $AWS_REGION."
+            exit 1
+          fi
+          echo "EC2_HOST=${host}" >> "$GITHUB_ENV"
+          echo "Resolved EC2 public IP: ${host}"
 
       - name: Log in to Amazon ECR
         id: login_ecr
@@ -153,6 +170,7 @@ jobs:
           TEST_OUTCOME: ${{ steps.test.outcome }}
           BUILD_IMAGE_OUTCOME: ${{ steps.build_image.outcome }}
           CONFIGURE_AWS_OUTCOME: ${{ steps.configure_aws.outcome }}
+          RESOLVE_EC2_HOST_OUTCOME: ${{ steps.resolve_ec2_host.outcome }}
           LOGIN_ECR_OUTCOME: ${{ steps.login_ecr.outcome }}
           PUSH_ECR_OUTCOME: ${{ steps.push_ecr.outcome }}
           SETUP_SSH_OUTCOME: ${{ steps.setup_ssh.outcome }}
@@ -169,6 +187,8 @@ jobs:
             failed_stage="Test"
           elif [ "$BUILD_IMAGE_OUTCOME" = failure ]; then
             failed_stage="Build image"
+          elif [ "$RESOLVE_EC2_HOST_OUTCOME" = failure ]; then
+            failed_stage="Resolve EC2 public IP"
           elif [ "$CONFIGURE_AWS_OUTCOME" = failure ] || [ "$LOGIN_ECR_OUTCOME" = failure ] || [ "$PUSH_ECR_OUTCOME" = failure ]; then
             failed_stage="Push to ECR"
           elif [ "$SETUP_SSH_OUTCOME" = failure ] || [ "$DEPLOY_OUTCOME" = failure ]; then
