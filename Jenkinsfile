@@ -11,7 +11,7 @@ pipeline {
     environment {
         AWS_REGION     = 'ap-south-1'
         ECR_REPOSITORY = 'flask-practice'
-        EC2_HOST       = '3.7.66.70'
+        EC2_INSTANCE_ID = credentials('ec2-instance-id')
         EC2_USER       = 'ubuntu'
         EMAIL_TO       = 'omprakash.tiwarimsc@gmail.com'
         AWS_ACCESS_KEY_ID     = credentials('aws-access-key-id')
@@ -99,7 +99,27 @@ pipeline {
 
         stage('Deploy') {
             steps {
-                script { env.FAILED_STAGE = env.STAGE_NAME }
+                script {
+                    env.FAILED_STAGE = env.STAGE_NAME
+                    env.EC2_HOST = sh(
+                        script: '''
+                            set -eu
+                            host=$(aws ec2 describe-instances \
+                                --region "$AWS_REGION" \
+                                --instance-ids "$EC2_INSTANCE_ID" \
+                                --filters "Name=instance-state-name,Values=running" \
+                                --query 'Reservations[0].Instances[0].PublicIpAddress' \
+                                --output text)
+                            if [ -z "$host" ] || [ "$host" = "None" ]; then
+                                echo "No public IP found for running EC2 instance $EC2_INSTANCE_ID in $AWS_REGION." >&2
+                                exit 1
+                            fi
+                            printf '%s' "$host"
+                        ''',
+                        returnStdout: true
+                    ).trim()
+                    echo "Deploying to EC2 host ${env.EC2_HOST}"
+                }
                 sshagent(credentials: ['ec2-ssh-key']) {
                     sh '''
 ssh -o StrictHostKeyChecking=accept-new $EC2_USER@$EC2_HOST "ECR_IMAGE=$ECR_IMAGE SHA=$SHA REGISTRY=$REGISTRY AWS_REGION=$AWS_REGION bash -s" <<'REMOTE'
