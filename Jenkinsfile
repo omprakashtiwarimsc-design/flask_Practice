@@ -11,7 +11,7 @@ pipeline {
     environment {
         AWS_REGION     = 'ap-south-1'
         ECR_REPOSITORY = 'flask-practice'
-        EC2_HOST       = '15.252.98.198'
+        EC2_HOST       = '3.7.66.70'
         EC2_USER       = 'ubuntu'
         EMAIL_TO       = 'omprakash.tiwarimsc@gmail.com'
         AWS_ACCESS_KEY_ID     = credentials('aws-access-key-id')
