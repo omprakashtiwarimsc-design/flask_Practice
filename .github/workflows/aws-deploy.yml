@@ -1,0 +1,259 @@
+name: Flask Practice CI/CD
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flask-practice-deployment
+  cancel-in-progress: false
+
+jobs:
+  build-test-deploy:
+    runs-on: ubuntu-latest
+
+    services:
+      mongo:
+        image: mongo:7.0
+        ports:
+          - 27018:27017
+
+    env:
+      AWS_REGION: ap-south-1
+      ECR_REPOSITORY: flask-practice
+      EC2_HOST: ${{ secrets.EC2_HOST }}
+      EC2_USER: ${{ secrets.EC2_USER }}
+
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        id: setup_python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        id: install_dependencies
+        run: |
+          python -m pip install --no-cache-dir -r requirements.txt
+
+      - name: Test
+        id: test
+        env:
+          MONGO_URI: mongodb://127.0.0.1:27018/test_student_db
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python - <<'PY'
+          import time
+          from pymongo import MongoClient
+
+          for attempt in range(30):
+              try:
+                  with MongoClient(
+                      "mongodb://127.0.0.1:27018",
+                      serverSelectionTimeoutMS=1000,
+                  ) as client:
+                      client.admin.command("ping")
+                  break
+              except Exception:
+                  if attempt == 29:
+                      raise
+                  time.sleep(2)
+          PY
+          python -m pytest -p no:cacheprovider test_app.py
+
+      - name: Build image
+        id: build_image
+        run: docker build -t "flask-app:${GITHUB_SHA}" .
+
+      - name: Validate deployment configuration
+        id: validate_deployment
+        run: |
+          if [ -z "$EC2_HOST" ]; then
+            echo "::error::GitHub Actions secret EC2_HOST is missing."
+            exit 1
+          fi
+          if [ -z "$EC2_USER" ]; then
+            echo "::error::GitHub Actions secret EC2_USER is missing."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials
+        id: configure_aws
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login_ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Push to ECR
+        id: push_ecr
+        env:
+          REGISTRY: ${{ steps.login_ecr.outputs.registry }}
+        run: |
+          ECR_IMAGE="${REGISTRY}/${ECR_REPOSITORY}"
+          docker tag "flask-app:${GITHUB_SHA}" "${ECR_IMAGE}:${GITHUB_SHA}"
+          docker push "${ECR_IMAGE}:${GITHUB_SHA}"
+          echo "REGISTRY=${REGISTRY}" >> "$GITHUB_ENV"
+          echo "ECR_IMAGE=${ECR_IMAGE}" >> "$GITHUB_ENV"
+
+      - name: Set up SSH agent
+        id: setup_ssh
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.EC2_SSH_KEY }}
+
+      - name: Deploy
+        id: deploy
+        run: |
+          ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+            "${EC2_USER}@${EC2_HOST}" \
+            "ECR_IMAGE=${ECR_IMAGE} SHA=${GITHUB_SHA} REGISTRY=${REGISTRY} AWS_REGION=${AWS_REGION} bash -s" <<'REMOTE'
+          set -e
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin "$REGISTRY"
+          docker pull "${ECR_IMAGE}:${SHA}"
+          docker stop flask-app 2>/dev/null || true
+          docker rm flask-app 2>/dev/null || true
+          docker run -d --name flask-app --restart unless-stopped \
+            --env-file /opt/flask/.env -p 5000:5000 "${ECR_IMAGE}:${SHA}"
+          REMOTE
+
+      - name: Health check
+        id: health_check
+        run: |
+          for attempt in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+              "http://${EC2_HOST}:5000/health" || true)
+            echo "Attempt ${attempt}: HTTP ${code}"
+            if [ "$code" = "200" ]; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+
+      - name: Record failed stage
+        id: record_failed_stage
+        if: always()
+        env:
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SETUP_PYTHON_OUTCOME: ${{ steps.setup_python.outcome }}
+          INSTALL_DEPENDENCIES_OUTCOME: ${{ steps.install_dependencies.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+          BUILD_IMAGE_OUTCOME: ${{ steps.build_image.outcome }}
+          CONFIGURE_AWS_OUTCOME: ${{ steps.configure_aws.outcome }}
+          LOGIN_ECR_OUTCOME: ${{ steps.login_ecr.outcome }}
+          PUSH_ECR_OUTCOME: ${{ steps.push_ecr.outcome }}
+          SETUP_SSH_OUTCOME: ${{ steps.setup_ssh.outcome }}
+          VALIDATE_DEPLOYMENT_OUTCOME: ${{ steps.validate_deployment.outcome }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          HEALTH_CHECK_OUTCOME: ${{ steps.health_check.outcome }}
+        run: |
+          failed_stage=""
+          if [ "$CHECKOUT_OUTCOME" = failure ]; then
+            failed_stage="Checkout"
+          elif [ "$SETUP_PYTHON_OUTCOME" = failure ] || [ "$INSTALL_DEPENDENCIES_OUTCOME" = failure ]; then
+            failed_stage="Install dependencies"
+          elif [ "$TEST_OUTCOME" = failure ]; then
+            failed_stage="Test"
+          elif [ "$BUILD_IMAGE_OUTCOME" = failure ]; then
+            failed_stage="Build image"
+          elif [ "$CONFIGURE_AWS_OUTCOME" = failure ] || [ "$LOGIN_ECR_OUTCOME" = failure ] || [ "$PUSH_ECR_OUTCOME" = failure ]; then
+            failed_stage="Push to ECR"
+          elif [ "$SETUP_SSH_OUTCOME" = failure ] || [ "$DEPLOY_OUTCOME" = failure ]; then
+            failed_stage="Deploy"
+          elif [ "$VALIDATE_DEPLOYMENT_OUTCOME" = failure ]; then
+            failed_stage="Deploy"
+          elif [ "$HEALTH_CHECK_OUTCOME" = failure ]; then
+            failed_stage="Health check"
+          fi
+          echo "failed_stage=${failed_stage}" >> "$GITHUB_OUTPUT"
+
+      - name: Send build notification
+        if: always()
+        env:
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          JOB_STATUS: ${{ job.status }}
+          COMMIT_SHA: ${{ github.sha }}
+          EC2_HOST: ${{ env.EC2_HOST }}
+          FAILED_STAGE: ${{ steps.record_failed_stage.outputs.failed_stage }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import smtplib
+          import ssl
+          import sys
+          from email.message import EmailMessage
+
+          required = (
+              "EMAIL_TO",
+              "SMTP_SERVER",
+              "SMTP_PORT",
+              "SMTP_USERNAME",
+              "SMTP_PASSWORD",
+          )
+          missing = [name for name in required if not os.environ.get(name)]
+          if missing:
+              print(
+                  "::warning::Email notification skipped; configure GitHub Actions "
+                  f"secrets: {', '.join(missing)}"
+              )
+              sys.exit(0)
+
+          status = os.environ["JOB_STATUS"].upper()
+          message = EmailMessage()
+          message["From"] = os.environ["SMTP_USERNAME"]
+          message["To"] = os.environ["EMAIL_TO"]
+          message["Subject"] = (
+              f"{status}: {os.environ['GITHUB_WORKFLOW']} "
+              f"#{os.environ['GITHUB_RUN_NUMBER']}"
+          )
+          message.set_content(
+              f"Commit SHA: {os.environ['COMMIT_SHA']}\n"
+              f"Failed stage: {os.environ.get('FAILED_STAGE') or 'none'}\n"
+              f"EC2 host: {os.environ['EC2_HOST']}\n"
+              f"Workflow run: {os.environ['RUN_URL']}\n"
+          )
+
+          port = int(os.environ["SMTP_PORT"])
+          if port == 465:
+              with smtplib.SMTP_SSL(
+                  os.environ["SMTP_SERVER"],
+                  port,
+                  timeout=30,
+                  context=ssl.create_default_context(),
+              ) as server:
+                  server.login(
+                      os.environ["SMTP_USERNAME"],
+                      os.environ["SMTP_PASSWORD"],
+                  )
+                  server.send_message(message)
+          else:
+              with smtplib.SMTP(
+                  os.environ["SMTP_SERVER"],
+                  port,
+                  timeout=30,
+              ) as server:
+                  server.starttls(context=ssl.create_default_context())
+                  server.login(
+                      os.environ["SMTP_USERNAME"],
+                      os.environ["SMTP_PASSWORD"],
+                  )
+                  server.send_message(message)
+          PY
